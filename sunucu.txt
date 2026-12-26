@@ -1,0 +1,67 @@
+// INSATIABLE günlük hatırlatma sunucusu (Cloudflare Worker).
+// Sakladığı tek şey: telefonun bildirim adresi, saat, saat dilimi, uygulamanın son açıldığı gün.
+// Bildirimin içi boş gider, yazıyı telefondaki uygulama kendisi koyar.
+const SITE = 'https://insatiableapp.github.io';
+const PUSH = /^(fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com|([\w-]+\.)*push\.apple\.com|([\w-]+\.)*notify\.windows\.com)$/;
+const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const enc = t => new TextEncoder().encode(t);
+const EC = { name: 'ECDSA', namedCurve: 'P-256' };
+
+async function anahtar(env) {
+  let k = await env.KV.get('_vapid', 'json');
+  if (!k) {
+    const p = await crypto.subtle.generateKey(EC, true, ['sign', 'verify']);
+    k = { priv: await crypto.subtle.exportKey('jwk', p.privateKey), pub: b64(await crypto.subtle.exportKey('raw', p.publicKey)) };
+    await env.KV.put('_vapid', JSON.stringify(k));
+  }
+  return k;
+}
+const kimlik = async e => 'a:' + b64(await crypto.subtle.digest('SHA-256', enc(e)));
+const yerel = (now, tz) => new Date(now - tz * 60000);
+const gunFark = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
+
+async function gonder(e, k) {
+  const h = b64(enc(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+  const p = b64(enc(JSON.stringify({ aud: new URL(e).origin, exp: Math.floor(Date.now() / 1000) + 43200, sub: SITE })));
+  const key = await crypto.subtle.importKey('jwk', k.priv, EC, false, ['sign']);
+  const im = b64(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, enc(h + '.' + p)));
+  return fetch(e, { method: 'POST', headers: { Authorization: `vapid t=${h}.${p}.${im}, k=${k.pub}`, TTL: '14400', Urgency: 'normal' } });
+}
+
+// Uygulamayı bugün açmamış olanlardan, seçtiği saat gelenler. 14 gün açmayana haftada bir, 60 gün açmayana hiç.
+async function tara(env, now) {
+  const k = await anahtar(env); let cursor, giden = 0;
+  do {
+    const l = await env.KV.list({ prefix: 'a:', cursor }); cursor = l.list_complete ? null : l.cursor;
+    for (const { name, metadata: m } of l.keys) {
+      if (!m) continue;
+      const y = yerel(now, m.tz), bugun = y.toISOString().slice(0, 10), f = gunFark(m.d, bugun);
+      if (y.getUTCHours() !== m.h || f < 1) continue;
+      if (f > 60) { await env.KV.delete(name); continue; }
+      if (f > 14 && f % 7) continue;
+      const e = await env.KV.get(name); if (!e) continue;
+      try { const x = await gonder(e, k); if (x.status === 404 || x.status === 410) await env.KV.delete(name); else if (x.ok) giden++; else console.log('gönderilemedi', x.status); } catch (h) { console.log('hata', h.message); }
+    }
+  } while (cursor);
+  return giden;
+}
+
+export default {
+  async fetch(q, env) {
+    const cors = { 'Access-Control-Allow-Origin': SITE, 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'GET,POST', Vary: 'Origin' };
+    const cevap = (t, s = 200) => new Response(t, { status: s, headers: cors });
+    if (q.method === 'OPTIONS') return cevap(null, 204);
+    const yol = new URL(q.url).pathname;
+    if (q.method === 'GET' && yol === '/anahtar') return cevap((await anahtar(env)).pub);
+    if (q.method !== 'POST' || !['/abone', '/sil'].includes(yol) || q.headers.get('Origin') !== SITE) return cevap('yok', 404);
+    let v; try { const t = await q.text(); if (t.length > 2000) throw 0; v = JSON.parse(t); const u = new URL(v.e); if (u.protocol !== 'https:' || !PUSH.test(u.hostname) || u.port) throw 0; } catch { return cevap('hatalı', 400); }
+    const id = await kimlik(v.e);
+    if (yol === '/sil') { await env.KV.delete(id); return cevap('tamam'); }
+    if (!Number.isInteger(v.h) || v.h < 0 || v.h > 23 || !Number.isInteger(v.tz) || Math.abs(v.tz) > 840 || !/^\d{4}-\d\d-\d\d$/.test(v.d) || Math.abs(gunFark(v.d, new Date().toISOString().slice(0, 10))) > 1) return cevap('hatalı', 400);
+    const ilk = v.ilk === 1 && !(await env.KV.get(id)); // hatırlatma yeni açıldıysa hemen bir onay bildirimi
+    await env.KV.put(id, v.e, { metadata: { h: v.h, tz: v.tz, d: v.d } });
+    if (ilk) { const x = await gonder(v.e, await anahtar(env)).catch(() => null); if (!x?.ok) { await env.KV.delete(id); console.log('ilk bildirim gitmedi', x?.status); return cevap('bildirim gitmedi', 502); } }
+    return cevap('tamam');
+  },
+  async scheduled(ev, env, ctx) { ctx.waitUntil(tara(env, Date.now())); }
+};
